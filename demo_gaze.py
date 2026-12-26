@@ -1,31 +1,37 @@
-from PyQt5 import QtCore, QtGui, QtWidgets
+from PyQt5 import QtCore, QtWidgets
 import sys
 import cv2
 import numpy as np
 import glob
 from demo import Demo
+from desktop_video import LatestFrameCapture, VideoView
 from gaze_estimation.utils import load_config
-from PIL import Image
-from PyQt5.QtGui import QPixmap, QImage, QPainter
-from PyQt5.QtWidgets import QApplication, QLabel
+from PyQt5.QtGui import QPixmap
 from PyQt5.QtCore import Qt
 
+
 class Ui_MainWindow(QtWidgets.QWidget):
+    FRAME_POLL_INTERVAL_MS = 30
+    CAMERA_ID = 0
+
     def __init__(self, parent=None):
         super().__init__(parent)  # 父类的构造函数
 
-        self.timer_camera = QtCore.QTimer()  # 定义定时器，用于控制显示视频的帧率
-        self.cap = cv2.VideoCapture()  # 视频流
-        self.CAM_NUM = 0  # 为0时表示视频流来自笔记本内置摄像头
+        self.timer_camera = QtCore.QTimer(self)
+        self.capture = None
+        self._home_geometry = None
 
-        self.mtx = [[595.63634982, 0., 353.69473266],    # 相机内参矩阵 u0=320,v0=240,fx=640,fy=640
-                     [0., 595.27746246, 224.01134454],
-                     [0.,   0.,   1.]]  #默认相机内参矩阵
-        self.dist = [1.16623349e-01, -1.01197424e+00, -3.02093914e-03,
-                     -9.15056844e-04,  1.81875875e+00]  #默认相机畸变向量
-        #
         self.config = load_config()
         self.demo = Demo(self.config)
+        self.demo.show_bbox = False
+        self.demo.show_landmarks = False
+        # 全屏箭头与十字在同一显示坐标系绘制，避免叠加原来的三维投影线。
+        self.demo.show_gaze_vector = False
+        # 保留原始标定值，避免后续帧使用已经缩放或去畸变的参数。
+        camera = self.demo.gaze_estimator.camera
+        self.mtx = camera.camera_matrix.copy()
+        self.dist = camera.dist_coefficients.copy()
+        self.calibration_size = (camera.width, camera.height)
 
         self.set_ui()     # 初始化程序界面
         self.slot_init()  # 初始化槽函数
@@ -59,7 +65,13 @@ class Ui_MainWindow(QtWidgets.QWidget):
         self.__layout_main.addLayout(self.__layout_fun_button)  # 把按键布局加入到总布局中
         self.__layout_main.addWidget(self.label_show_camera)  # 把用于显示视频的Label加入到总布局中
         '''总布局布置好后就可以把总布局作为参数传入下面函数'''
-        self.setLayout(self.__layout_main)  # 到这步才会显示所有控件
+        self.home = QtWidgets.QWidget()
+        self.home.setLayout(self.__layout_main)
+        self.video_view = VideoView(self.demo.gaze_estimator.camera)
+        self.pages = QtWidgets.QStackedLayout(self)
+        self.pages.addWidget(self.home)
+        self.pages.addWidget(self.video_view)
+        self.button_open_camera.setToolTip('全屏后按 G 切换短箭头，S 切换十字防抖，Esc 关闭相机并返回')
 
     '''初始化所有槽函数'''
 
@@ -70,7 +82,7 @@ class Ui_MainWindow(QtWidgets.QWidget):
             self.button_open_camera_clicked)  # 若该按键被点击，则调用button_open_camera_clicked()
         self.timer_camera.timeout.connect(self.show_camera)  # 若定时器结束，则调用show_camera()
         # self.button_close.clicked.connect(self.close)  # 若该按键被点击，则调用close()，注意这个close是父类QtWidgets.QWidget自带的，会关闭程序
-        self.button_close.clicked.connect(QtWidgets.qApp.quit)
+        self.button_close.clicked.connect(self.close)
     '''槽函数之一'''
 
     def button_camera_correct_clicked(self):
@@ -107,57 +119,98 @@ class Ui_MainWindow(QtWidgets.QWidget):
         images = glob.glob("./images/*.png")  # 黑白棋盘的图片路径
         obj_points = []
         img_points = []
+        calibration_size = None
         for i in images:
             img = cv2.imread(i)
             gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            size = gray.shape[::-1]
             ret, corners = cv2.findChessboardCorners(gray, (9, 6), None)
-            if ret:
-                obj_points.append(objp)
-                corners2 = cv2.cornerSubPix(gray, corners, (5, 5), (-1, -1),
-                                            (cv2.TERM_CRITERIA_MAX_ITER | cv2.TERM_CRITERIA_EPS, 30, 0.001))
-                if [corners2]:
-                    img_points.append(corners2)
-                else:
-                    img_points.append(corners)
-                cv2.drawChessboardCorners(img, (9, 6), corners, ret)  # 记住，OpenCV的绘制函数一般无返回值
-                cv2.waitKey(1)
-        _, mtx, dist, _, _ = cv2.calibrateCamera(obj_points, img_points, size, None, None)
-        self.mtx = mtx
-        self.dist = dist
+            if not ret:
+                continue
+            # images 还包含不同尺寸的推理截图，只有棋盘图能决定标定分辨率。
+            if calibration_size is not None and calibration_size != gray.shape[::-1]:
+                QtWidgets.QMessageBox.warning(self, '相机标定', '棋盘图分辨率不一致，已保留原参数。')
+                return
+            calibration_size = gray.shape[::-1]
+            obj_points.append(objp)
+            img_points.append(cv2.cornerSubPix(
+                gray, corners, (5, 5), (-1, -1),
+                (cv2.TERM_CRITERIA_MAX_ITER | cv2.TERM_CRITERIA_EPS, 30, 0.001)))
+        if not img_points:
+            QtWidgets.QMessageBox.warning(self, '相机标定', '未检测到完整棋盘，已保留原参数。')
+            return
+        _, self.mtx, self.dist, _, _ = cv2.calibrateCamera(
+            obj_points, img_points, calibration_size, None, None)
+        self.calibration_size = calibration_size
         msg = QtWidgets.QMessageBox.warning(self, 'warning', "相机标定完成，可以开始视线估计", buttons=QtWidgets.QMessageBox.Ok)
 
 
 
     def button_open_camera_clicked(self):
-        if self.timer_camera.isActive() == False:  # 若定时器未启动
-            flag = self.cap.open(self.CAM_NUM)  # 参数是0，表示打开笔记本的内置摄像头，参数是视频文件路径则打开视频
-            if flag == False:  # flag表示open()成不成功
-                msg = QtWidgets.QMessageBox.warning(self, 'warning', "请检查相机于电脑是否连接正确", buttons=QtWidgets.QMessageBox.Ok)
-            else:
-                self.timer_camera.start(30)  # 定时器开始计时30ms，结果是每过30ms从摄像头中取一帧显示
-                self.button_open_camera.setText('关闭相机')
-        else:
-            self.timer_camera.stop()  # 关闭定时器
-            self.cap.release()  # 释放视频流
-            self.label_show_camera.clear()  # 清空视频显示区域
-            self.button_open_camera.setText('打开相机')
+        """收到首帧后再进入全屏，打开失败时留在原界面。"""
+        if self.capture is not None:
+            return
+        self.button_open_camera.setEnabled(False)
+        self.button_clib_camera.setEnabled(False)
+        self.button_open_camera.setText('打开中…')
+        self.capture = LatestFrameCapture(self.CAMERA_ID, self)
+        self.capture.start()
+        self.timer_camera.start(self.FRAME_POLL_INTERVAL_MS)
 
     def show_camera(self):
-        flag, self.image = self.cap.read()  # 从视频流中读取
-        if not flag:
+        """只在有新帧时推理，画面与注视点一起提交给界面。"""
+        if self.capture is None:
             return
+        if not self.capture.isRunning():
+            self.stop_camera()
+            QtWidgets.QMessageBox.warning(self, '相机', '无法读取相机画面，请检查设备连接。')
+            return
+        frame = self.capture.take_latest()
+        if frame is None:
+            return
+        if self._home_geometry is None:
+            self._home_geometry = self.saveGeometry()
+            self.pages.setCurrentWidget(self.video_view)
+            self.showFullScreen()
 
-        # self.config = load_config()
-        # self.demo = Demo(self.config)
-        cv2.imwrite("./images/" + 'capread.png', self.image, [int(cv2.IMWRITE_PNG_COMPRESSION), 0])
-        face_image = self.demo.run(self.image, self.mtx, self.dist) # 图像，相机内参矩阵，相机畸变参数(默认）
-        # face_image = self.image
-        show = cv2.resize(face_image, (640, 480))  # 把读到的帧的大小重新设置为 640x480
-        show = cv2.cvtColor(show, cv2.COLOR_BGR2RGB)  # 视频色彩转换回RGB，这样才是现实的颜色
-        showImage = QtGui.QImage(show.data, show.shape[1], show.shape[0],
-                                 QtGui.QImage.Format_RGB888)  # 把读取到的视频数据变成QImage形式
-        self.label_show_camera.setPixmap(QtGui.QPixmap.fromImage(showImage))  # 往显示视频的Label里 显示QImage
+        image = self.demo.run(frame, self.mtx, self.dist, self.calibration_size)
+        self.video_view.set_frame(image, self.demo.primary_face)
+
+    def stop_camera(self):
+        """结束采集并恢复启动相机之前的窗口位置和大小。"""
+        if self.capture is None:
+            return
+        self.timer_camera.stop()
+        self.capture.requestInterruption()
+        self.capture.wait()
+        self.capture.deleteLater()
+        self.capture = None
+        self.video_view.clear()
+        if self._home_geometry is not None:
+            self.pages.setCurrentWidget(self.home)
+            self.showNormal()
+            self.restoreGeometry(self._home_geometry)
+            self._home_geometry = None
+        self.button_open_camera.setText('打开相机')
+        self.button_open_camera.setEnabled(True)
+        self.button_clib_camera.setEnabled(True)
+
+    def keyPressEvent(self, event):
+        if self.capture is not None and event.key() == Qt.Key_Escape:
+            self.stop_camera()
+            return
+        if self.capture is not None and event.key() == Qt.Key_G:
+            if not event.isAutoRepeat():
+                self.video_view.toggle_arrow()
+            return
+        if self.capture is not None and event.key() == Qt.Key_S:
+            if not event.isAutoRepeat():
+                self.video_view.toggle_stabilization()
+            return
+        super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        self.stop_camera()
+        super().closeEvent(event)
 
 
 if __name__ == '__main__':

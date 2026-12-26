@@ -95,7 +95,7 @@ config.face_detector.dlib.model = 'data/dlib/shape_predictor_68_face_landmarks.d
 # Gaze estimator
 config.gaze_estimator = ConfigNode()
 config.gaze_estimator.checkpoint = 'data/models/Rev_20-1-0001episode_epoch_16_ckpt.pth.tar'
-config.gaze_estimator.camera_params = 'data/calib/normalized_camera_params_face.yaml'
+config.gaze_estimator.camera_params = 'data/calib/sample_params.yaml'
 config.gaze_estimator.normalized_camera_params = 'data/calib/normalized_camera_params_face.yaml'
 config.gaze_estimator.normalized_camera_distance = 0.6
 

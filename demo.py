@@ -39,6 +39,8 @@ class Demo:
         self.show_landmarks = self.config.demo.show_landmarks
         self.show_normalized_image = self.config.demo.show_normalized_image
         self.show_template_model = self.config.demo.show_template_model
+        self.show_gaze_vector = True
+        self.primary_face: Optional[Face] = None
 
     # def run(self):
     #     while True:
@@ -78,26 +80,43 @@ class Demo:
     #     if self.writer:
     #         self.writer.release()
 
-    def run(self, frame, camera_matrix, dist_coefficients):
-        camera_matrix = np.array(camera_matrix)
-        dist_coefficients = np.array(dist_coefficients)
-        # ok, frame = self.cap.read()
-        # 首先对图像frame去畸变，相机参数在data/clib/sample_params.yaml
-        # undistorted = cv2.undistort(
-        #     frame, self.gaze_estimator.camera.camera_matrix,
-        #     self.gaze_estimator.camera.dist_coefficients)
-        undistorted = cv2.undistort(frame, camera_matrix, dist_coefficients)
+    def _undistort_frame(self, frame, camera_matrix, dist_coefficients, calibration_size):
+        """将原始标定内参换算到当前帧，并同步去畸变后的相机坐标系。"""
+        height, width = frame.shape[:2]
+        intrinsics = np.array(camera_matrix, dtype=float, copy=True)
+        if calibration_size is not None:
+            # 同一视场下的图像缩放只改变像素内参，畸变系数不随尺寸缩放。
+            calibration_width, calibration_height = calibration_size
+            intrinsics[0] *= width / calibration_width
+            intrinsics[1] *= height / calibration_height
 
-        self.visualizer.set_image(frame.copy())  #######设置画图的区域
+        distortion = np.asarray(dist_coefficients, dtype=float)
+        undistorted = cv2.undistort(frame, intrinsics, distortion, newCameraMatrix=intrinsics)
+
+        # PnP、归一化和绘图共享此对象。去畸变后的像素不能再次应用镜头畸变。
+        camera = self.gaze_estimator.camera
+        camera.width, camera.height = width, height
+        camera.camera_matrix = intrinsics
+        camera.dist_coefficients = np.zeros_like(distortion)
+        return undistorted
+
+    def run(self, frame, camera_matrix, dist_coefficients, calibration_size=None):
+        """未提供标定尺寸时，传入的内参应已对应当前帧的分辨率。"""
+        undistorted = self._undistort_frame(
+            frame, camera_matrix, dist_coefficients, calibration_size)
+        self.visualizer.set_image(undistorted.copy())
         faces = self.gaze_estimator.detect_faces(undistorted)
+        # 桌面演示只显示一个注视点，多人时选画面中最大的人脸。
+        self.primary_face = max(
+            faces, key=lambda face: np.prod(face.bbox[1] - face.bbox[0]), default=None)
         for face in faces:
-            cv2.imwrite("./images/" + 'undistorted.png', undistorted, [int(cv2.IMWRITE_PNG_COMPRESSION), 0])
             self.gaze_estimator.estimate_gaze(undistorted, face)  # 估计视线方向，face.gaze_vector()是原始相机坐标系中的视线方向
             self._draw_face_bbox(face)  # true
             # self._draw_head_pose(face)
             self._draw_landmarks(face)  # true
             self._draw_face_template_model(face)  # false
-            self._draw_gaze_vector(face)
+            if self.show_gaze_vector:
+                self._draw_gaze_vector(face)
             self._display_normalized_image(face)
 
         self.visualizer.image = self.visualizer.image[:, ::-1]

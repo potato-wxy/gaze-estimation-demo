@@ -1,7 +1,6 @@
 import logging
 from typing import List
 
-import cv2
 import numpy as np
 import torch
 from torchvision.utils import save_image
@@ -75,7 +74,6 @@ class GazeEstimator:
             self._run_mpiigaze_model(face)
         elif self._config.mode == GazeEstimationMethod.MPIIFaceGaze.name:
             self._head_pose_normalizer.normalize(image, face)  # 获得相机坐标系下的归一化的头部姿势以及图像
-            cv2.imwrite("./images/" + 'before_estimate.png', face.normalized_image, [int(cv2.IMWRITE_PNG_COMPRESSION), 0])
             self._run_mpiifacegaze_model(face)
 
     def _run_mpiigaze_model(self, face: Face) -> None:
